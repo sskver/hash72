@@ -38,6 +38,9 @@ func decBuf(b []byte) []byte {
 // the firmware runs the whitebox three times and each output gives an iv the verifier accepts.
 // this is the first one, the branch itunes, MusicBee and ihash all produce.
 func IV(guid8, rnd12 []byte) []byte {
+	if len(guid8) != 8 || len(rnd12) != 12 {
+		panic("hash72: guid must be 8 bytes and rnd12 12 bytes")
+	}
 	in0 := encBuf(append(append([]byte{}, guid8...), rnd12[:8]...))
 	o0 := wbCipher(in0)
 	v := new(big.Int).SetBytes(decBuf(o0))
@@ -50,8 +53,27 @@ func IV(guid8, rnd12 []byte) []byte {
 	return out
 }
 
+// HashInfo assembles a libgpod HashInfo file: "HASHv0" || uuid20 || rnd12 || iv16, 54 bytes.
+// uuid20 is the 8-byte firewire GUID followed by 12 zero bytes, the way libgpod's
+// itdb_device_get_hex_uuid fills it and what ihash.marcan.st serves.
+func HashInfo(guid8, rnd12, iv16 []byte) []byte {
+	if len(guid8) != 8 || len(rnd12) != 12 || len(iv16) != 16 {
+		panic("hash72: guid 8, rnd12 12 and iv16 16 bytes required")
+	}
+	out := make([]byte, 0, 54)
+	out = append(out, "HASHv0"...)
+	out = append(out, guid8...)
+	out = append(out, make([]byte, 12)...)
+	out = append(out, rnd12...)
+	out = append(out, iv16...)
+	return out
+}
+
 // Sign returns the 46-byte hash72 signature: 01 00 || rnd12 || ct32.
 func Sign(guid8, digest20, rnd12 []byte) []byte {
+	if len(guid8) != 8 || len(digest20) != 20 || len(rnd12) != 12 {
+		panic("hash72: guid 8, digest 20 and rnd12 12 bytes required")
+	}
 	block, err := aes.NewCipher(pubKey)
 	if err != nil {
 		panic(err)

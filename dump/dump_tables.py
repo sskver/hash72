@@ -34,16 +34,28 @@ WRAPPER = 0x0836749C       # the signature wrapper; it supplies the whitebox key
 
 LADDER = {}                # holds the limb unscale factor, set before any bignum decode
 
+# Scratch windows the firmware may touch without being pre-mapped. Anything outside faults loudly
+# instead of being silently zero-filled: a wrong image should fail rather than "work" on phantom
+# pages. If another firmware build needs a different window, add it here.
+LAZY_RANGES = [
+    (0x0, 0x1000),  # the stub's heap-init helper reads 0x20 once; zero-fill is harmless for it
+    (0x20000000, 0x24000000),  # stub area and surrounding SRAM
+    (0x30000000, 0x34000000),  # stack, heap, buffers
+]
+
 # Read order inside one whitebox call, established by the original trace work:
 #   [0..15]    input table reads
 #   [16..159]  9 rounds x 16 slots of 4-byte T-table reads
 #   [160..175] final table reads
+#   [176..191] sixteen further reads the fit does not use
 N_READS = 192
 
 
 class Emu:
     def __init__(self, retail, stub):
         mu = self.mu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+        self.bad_access = None   # first out-of-window unmapped access, if any
+        self.lazy_pages = 0
         mu.mem_map(BASE, 0x04000000)
         mu.mem_write(BASE, retail)
         mu.mem_map(STUB_BASE, 0x100000)
@@ -53,13 +65,34 @@ class Emu:
         mu.mem_map(BUF, 0x100000)
         mu.hook_add(UC_HOOK_MEM_UNMAPPED, self._lazy)
         rd = lambda a: struct.unpack('<I', self.read(a, 4))[0]
-        heap_obj = self.call(0x08264964, [rd(0x082724b0), rd(0x082724b4)], thumb=True)
-        mu.mem_write(rd(0x082724ac), struct.pack('<I', heap_obj))
+        slot, arg_a, arg_b = rd(0x082724ac), rd(0x082724b0), rd(0x082724b4)
+        if not (slot and arg_a and arg_b):
+            raise SystemExit(f'firmware globals 0x082724ac/b0/b4 are unpopulated '
+                             f'({slot:#x}, {arg_a:#x}, {arg_b:#x}) - wrong image?')
+        heap_obj = self.call(0x08264964, [arg_a, arg_b], thumb=True)
+        if not heap_obj:
+            raise SystemExit('heap object init returned NULL - wrong image?')
+        mu.mem_write(slot, struct.pack('<I', heap_obj))
         self.call(0x08196860, [heap_obj, HEAP, 0x400000, 0], thumb=True)
 
     def _lazy(self, uc, access, addr, size, value, ud):
-        uc.mem_map(addr & ~0xFFF, 0x1000)
-        return True
+        page = addr & ~0xFFF
+        if any(lo <= page < hi for lo, hi in LAZY_RANGES):
+            uc.mem_map(page, 0x1000)
+            self.lazy_pages += 1
+            return True
+        # Outside every scratch window: record it and let unicorn raise. Exceptions raised from a
+        # hook are swallowed by unicorn, so the call sites translate bad_access into a clear error.
+        self.bad_access = (addr, size, uc.reg_read(UC_ARM_REG_PC), access)
+        return False
+
+    def _fault(self, ex):
+        if self.bad_access:
+            addr, size, pc, access = self.bad_access
+            kind = {19: 'read', 20: 'write', 21: 'fetch'}.get(access, f'access {access}')
+            raise SystemExit(f'unmapped {kind} at {addr:#010x} size {size} (pc {pc:#010x}) is outside '
+                             'every scratch range - wrong image, or add the range to LAZY_RANGES') from ex
+        raise ex
 
     def read(self, a, n):
         return bytes(self.mu.mem_read(a, n))
@@ -73,7 +106,14 @@ class Emu:
             mu.reg_write(UC_ARM_REG_R0 + i, a)
         mu.reg_write(UC_ARM_REG_SP, STACK_TOP - 0x8000)
         mu.reg_write(UC_ARM_REG_LR, DONE | (1 if thumb else 0))
-        mu.emu_start(fn | (1 if thumb else 0), DONE, count=count)
+        try:
+            mu.emu_start(fn | (1 if thumb else 0), DONE, count=count)
+        except UcError as ex:
+            self._fault(ex)
+        pc = mu.reg_read(UC_ARM_REG_PC)
+        if (pc & ~1) != DONE:
+            raise SystemExit(f'call to {fn:#08x} never returned within {count} instructions '
+                             f'(stopped at pc {pc:#08x})')
         return mu.reg_read(UC_ARM_REG_R0)
 
 
@@ -133,6 +173,8 @@ def discover_firmware_values(e):
     except UcError as ex:
         for h in (hk, hl, ha):
             mu.hook_del(h)
+        if e.bad_access:
+            e._fault(ex)
         raise SystemExit(f'wrapper run failed: {ex} (last pc {last["pc"]:#08x})')
     for h in (hk, hl, ha):
         mu.hook_del(h)
@@ -218,6 +260,8 @@ def derive_affine(e):
     b = tb[0]
     if not all((a * i + b) % 256 == tb[i] for i in range(16)):
         raise SystemExit(f'byte transform is not affine: {[t for t in tb]}')
+    if a % 2 == 0:
+        raise SystemExit(f'byte transform slope {a} is even - not invertible mod 256')
     ia = pow(a, -1, 256)
     return {'decA': a, 'decB': b, 'encA': ia, 'encB': (-b * ia) % 256}
 
@@ -239,11 +283,13 @@ def derive_bases(all_reads):
     if max(rnd) - TB >= 0x1000:
         raise SystemExit(f'T-table span is {max(rnd) - TB:#x}, expected < 0x1000')
     INB, FINB = min(inp), min(fin)
-    # Each group is 16 per-slot byte tables of 256 entries, so the group spans < 0x1000.
-    for name, vals in (('input', inp), ('final', fin)):
+    # The input group is 16 identical per-slot copies of a 256-entry byte table (the fit indexes
+    # one copy for all 16 slots), so it spans < 0x1000. The final group is a single 256-entry
+    # table - its offsets index the 256-column output tables - so it spans < 0x100.
+    for name, vals, lim in (('input', inp, 0x1000), ('final', fin, 0x100)):
         span = max(vals) - min(vals)
-        if span >= 0x1000:
-            raise SystemExit(f'{name} table group span is {span:#x}, expected < 0x1000')
+        if span >= lim:
+            raise SystemExit(f'{name} table span is {span:#x}, expected < {lim:#x}')
     return TB, INB, FINB
 
 
@@ -259,9 +305,10 @@ def parse(reads, TB, INB, FINB):
         rounds.append(g)
     fin = [a - FINB for a, _ in reads[160:176]]
     inidx = [a - INB for a, _ in reads[:16]]
-    for name, vals in (('input', inidx), ('final', fin)):
+    # input: 16 per-slot copies of one table (offsets up to 0xfff); final: one table (< 0x100)
+    for name, vals, lim in (('input', inidx, 0x1000), ('final', fin, 0x100)):
         for v in vals:
-            if not 0 <= v < 0x1000:
+            if not 0 <= v < lim:
                 raise SystemExit(f'{name} table offset {v:#x} out of range - wrong base')
     return rounds, fin, inidx
 
@@ -331,7 +378,6 @@ def main():
         return struct.unpack('<I', blob[a - BB:a - BB + 4])[0]
 
     T0 = list(blob[INB - BB:INB - BB + 256])
-    FinT = list(blob[FINB - BB:FINB - BB + 256])
     TT = [[u32le(TB + k * 0x400 + 4 * idx) for idx in range(256)] for k in range(4)]
     print(f'TB={TB:#08x} INB={INB:#08x} FINB={FINB:#08x}')
 
@@ -450,25 +496,27 @@ def main():
     if ok != len(held):
         raise SystemExit('VALIDATION FAILED - refusing to emit tables')
 
-    emit_go(args.out, T0, c1, K9, p1, k1, tabsN, permMid, Pm9, Ks, G, TT, TB, INB, FINB, lad, aff, key)
+    if e.lazy_pages:
+        print(f'firmware used {e.lazy_pages} lazily-mapped scratch pages')
+    emit_go(args.out, T0, c1, K9, p1, k1, tabsN, permMid, Pm9, Ks, G, TT, lad, aff)
     print('wrote', args.out)
 
 
-def emit_go(path, T0, c1, K9, p1, k1, tabsN, permMid, permLast, Ks, G, TT, TB, INB, FINB, lad, aff, key):
+def emit_go(path, T0, c1, K9, p1, k1, tabsN, permMid, permLast, Ks, G, TT, lad, aff):
     L = ['package main', '',
          'import "math/big"',
          '',
          '// generated by dump/dump_tables.py from a firmware image you supply. do not hand edit.',
-         '// nothing here is hardcoded: the key and ladder constants are read out of the running',
-         '// firmware, the bases come from observed reads, and the rest is solved from traces.',
-         f'const wbKeyHex = "{key.hex()}"',
+         '// nothing here is hardcoded: the ladder constants are read out of the running firmware,',
+         '// the whitebox key is absorbed into the tables, and the rest is solved from traces.',
          f'const ladderNHex = "{lad["N"]:032x}"',
          f'const ladderMHex = "{lad["M"]:032x}"',
+         '',
          f'var ladderCst = big.NewInt({lad["cst"]})',
          f'var ladderReduce = big.NewInt({lad["red"]})',
+         '',
          f'const decA, decB = {aff["decA"]}, {aff["decB"]}',
-         f'const encA, encB = {aff["encA"]}, {aff["encB"]}',
-         '']
+         f'const encA, encB = {aff["encA"]}, {aff["encB"]}']
 
     def flat(name, vals, typ):
         L.append('')

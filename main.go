@@ -12,7 +12,7 @@ func main() {
 	digest := flag.String("digest", "", "20-byte digest as 40 hex chars, for signing a known SHA1")
 	itdb := flag.String("itdb", "", "path to Locations.itdb; the digest is computed from it")
 	out := flag.String("out", "", "write the full .cbk here (needs -itdb)")
-	uuid := flag.Bool("uuid", false, "also print a libgpod-style HashInfo (uuid20 || rnd12 || iv16)")
+	uuid := flag.Bool("uuid", false, "also print a libgpod HashInfo file (HASHv0 || uuid20 || rnd12 || iv16)")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: hash72 [-rnd HEX24] [-digest HEX40] [-itdb FILE] [-out FILE] [-uuid] GUID16")
 		fmt.Fprintln(os.Stderr, "       GUID16 is the 16-char Firewire ID as hex, e.g. 0102030405060708")
@@ -20,6 +20,15 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	if *out != "" && *itdb == "" {
+		fmt.Fprintln(os.Stderr, "-out needs -itdb")
+		os.Exit(2)
+	}
+	if *digest != "" && *itdb != "" {
+		fmt.Fprintln(os.Stderr, "-digest and -itdb are mutually exclusive")
+		os.Exit(2)
+	}
 
 	if flag.NArg() != 1 {
 		flag.Usage()
@@ -52,8 +61,7 @@ func main() {
 	fmt.Printf("iv    %x\n", iv)
 
 	if *uuid {
-		id20 := append(append([]byte{}, guid...), make([]byte, 12)...)
-		fmt.Printf("hashinfo %x\n", append(append(id20, rnd...), iv...))
+		fmt.Printf("hashinfo %x\n", HashInfo(guid, rnd, iv))
 	}
 
 	if *itdb != "" {
